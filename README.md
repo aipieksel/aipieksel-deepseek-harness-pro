@@ -1,3 +1,5 @@
+<p align="center"><img src="Resources/AppIcon.svg" width="112" alt="AIPieksel DeepSeek Harness Pro app icon"></p>
+
 # AIPieksel DeepSeek Harness Pro
 
 **Turn DeepSeek Harness into a multi-project AI engineering cockpit—with native macOS launching, signed-in Codex & Grok CLI models, local Metal GPU voice dictation, interactive HTML/image comments, persistent Tasks, and zero repeated setup.**
