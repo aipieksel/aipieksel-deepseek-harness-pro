@@ -662,7 +662,7 @@ window.__ModuleLoader__.load({
               await api({action:'process',id:row.id});
               let done;
               do {await new Promise(r=>setTimeout(r,750));done=await api({action:'recording',id:row.id});s.status=done.status==='cleaning'?'Cleaning up…':'Transcribing…';notify();}while(!['ready','failed'].includes(done.status));
-              if(done.status==='failed')throw Error(done.error+' — recording saved.');
+              if(done.status==='failed')throw Error(done.error+(done.raw?' Raw transcript is ready — open Saved recordings to insert it.':' — recording saved.'));
               s.ready=done;await deliver(id,{...done,...sendOverride===undefined?{}:{send:sendOverride}},anchor,onText);s.busy=false;notify();
             })();
             recordingJobs.set(row.id,job);

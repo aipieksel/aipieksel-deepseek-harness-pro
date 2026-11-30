@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import {mkdtemp,writeFile,readFile,rm} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {generate,parseReply,responseSchemaFor,requestText,validatedReply} from '../lib/cli-adapter.js';
+import {cliFailure,generate,parseReply,responseSchemaFor,requestText,runProcess,validatedReply} from '../lib/cli-adapter.js';
 
 test('response schema admits only supplied tool names, including no-tool requests',()=>{
   const schema=responseSchemaFor([{name:'read'},{name:'skill'}]);
@@ -64,4 +64,34 @@ test('protocol correction retries once before dispatch and never retries process
   attempts=[];await assert.rejects(validatedReply(async n=>{attempts.push(n);throw Error('process failed');},[]),/process failed/);assert.deepEqual(attempts,[0]);
   const controller=new AbortController();attempts=[];
   await assert.rejects(validatedReply(async n=>{attempts.push(n);controller.abort(Error('cancelled'));return '{}';},[],controller.signal),/cancelled/);assert.deepEqual(attempts,[0]);
+});
+
+test('Codex usage-limit stderr becomes one actionable failure instead of startup log noise',()=>{
+  const stderr = [
+    '2026-11-30T17:26:39.454872Z WARN codex_rollout::list: state db discrepancy during find_thread_path_by_id_str_in_subdir: falling_back',
+    '2026-11-30T17:26:49.826828Z WARN codex_skills_extension::loader::metadata: ignoring file:///Users/example/agents/openai.yaml: invalid openai.yaml',
+    '2026-11-30T17:26:56.062485Z WARN codex_core::session::startup_prewarm: startup websocket prewarm setup failed: You’ve hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase more credits or try again at Dec 5th, 2026 5:15 AM.',
+  ].join('\n');
+  const failure = cliFailure(1, stderr, 'Codex CLI');
+  assert.equal(failure.code, 'CLI_USAGE_LIMIT');
+  assert.match(failure.message, /Codex CLI usage limit reached/);
+  assert.match(failure.message, /Retry at Dec 5th, 2026 5:15 AM/);
+  assert.match(failure.message, /Switch the cleanup provider/);
+  assert.doesNotMatch(failure.message, /state db discrepancy|openai\.yaml/);
+});
+
+test('ordinary CLI failures retain the useful diagnostic and redact keys',()=>{
+  const failure = cliFailure(1, 'WARN noisy startup line\nERROR: model unavailable\nkey sk-secret-value', 'Codex CLI');
+  assert.equal(failure.code, 'CLI_FAILED');
+  assert.match(failure.message, /ERROR: model unavailable/);
+  assert.doesNotMatch(failure.message, /sk-secret-value/);
+});
+
+test('runProcess reports the usage limit without retrying the CLI',async()=>{
+  const dir=await mkdtemp(join(tmpdir(),'ap-cli-usage-'));
+  try {
+    const fake=join(dir,'codex');
+    await writeFile(fake,`#!${process.execPath}\nprocess.stderr.write("2026-11-30T17:26:56Z WARN startup: You’ve hit your usage limit. Try again at Dec 5th, 2026 5:15 AM.\\n");process.exit(1);`,{mode:0o700});
+    await assert.rejects(runProcess(fake,[],{cliLabel:'Codex CLI'}),e=>e.code==='CLI_USAGE_LIMIT'&&/Retry at Dec 5th, 2026 5:15 AM/.test(e.message)&&/Codex CLI usage limit/.test(e.message));
+  } finally { await rm(dir,{recursive:true,force:true}); }
 });

@@ -21,7 +21,28 @@ export async function executable(provider) {
   throw new LlmError(`${name} CLI was not found. Install it and sign in, or configure HARNESS_PRO_${name.toUpperCase()}.`, 'CLI_NOT_FOUND');
 }
 
-export function runProcess(binary, args, { input, signal, cwd, env, timeout = 900000, maxBytes = 32 * 1024 * 1024 } = {}) {
+const ansiPattern = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+// Codex prints a lot of startup diagnostics before the one line that matters.
+// Keep the failure useful without dumping the whole roll-out log into the
+// composer status.
+export function cliFailure(code, stderr, label = 'CLI') {
+  const text = String(stderr || '').replace(ansiPattern, '').replace(/(?:sk-|xai-)[A-Za-z0-9_-]+/g, '[redacted]').trim();
+  const usage = text.match(/(?:^|\n).*?(?:hit your usage limit|usage limit (?:has been )?reached|purchase more credits).*?(?=\n|$)/i)?.[0]?.trim();
+  if (usage) {
+    const retry = usage.match(/try again at\s+([^.\n]+)/i)?.[1]?.trim();
+    return {
+      code: 'CLI_USAGE_LIMIT',
+      message: `${label} usage limit reached.${retry ? ` Retry at ${retry}.` : ''} Switch the cleanup provider in Settings or wait for the limit to reset.`
+    };
+  }
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(Boolean)
+    .filter(line => !/\b(?:WARN|INFO|DEBUG|TRACE)\b/.test(line))
+    .filter(line => !/codex_skills_extension|state db discrepancy|startup websocket prewarm/i.test(line));
+  const detail = (lines.slice(-3).join(' ') || text).replace(/\s+/g, ' ').trim();
+  return { code: 'CLI_FAILED', message: `CLI exited with code ${code}: ${detail.slice(-600) || 'no diagnostic output'}` };
+}
+
+export function runProcess(binary, args, { input, signal, cwd, env, timeout = 900000, maxBytes = 32 * 1024 * 1024, cliLabel } = {}) {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason || new Error('Cancelled'));
     const child = spawn(binary, args, { cwd, env: { ...process.env, PATH: `/opt/homebrew/bin:/usr/local/bin:${process.env.PATH || ''}`, ...env }, stdio: ['pipe','pipe','pipe'], detached: process.platform !== 'win32' });
@@ -33,7 +54,12 @@ export function runProcess(binary, args, { input, signal, cwd, env, timeout = 90
     child.stdout.on('data', b => { stdout += b; if (Buffer.byteLength(stdout) > maxBytes) stop(new Error('CLI output exceeded limit')); });
     child.stderr.on('data', b => { stderr = (stderr + b).slice(-8192); });
     child.on('error', e => { failed = e; });
-    child.on('close', code => { clearTimeout(timer); signal?.removeEventListener('abort', abort); if (failed) reject(failed); else if (code !== 0) reject(new LlmError(`CLI exited with code ${code}: ${stderr.replace(/(?:sk-|xai-)[A-Za-z0-9_-]+/g, '[redacted]').slice(-1200)}`, 'CLI_FAILED')); else resolve(stdout); });
+    child.on('close', code => {
+      clearTimeout(timer); signal?.removeEventListener('abort', abort);
+      if (failed) reject(failed);
+      else if (code !== 0) { const failure = cliFailure(code, `${stderr}\n${stdout}`.slice(-8192), cliLabel || binary.split('/').pop()); reject(new LlmError(failure.message, failure.code)); }
+      else resolve(stdout);
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });
@@ -120,7 +146,7 @@ export async function generate(options) {
         if (options.reasoningEffort) args.push('-c', `model_reasoning_effort=${JSON.stringify(options.reasoningEffort)}`);
         for(const [index,img] of (options.images||[]).entries()){const file=join(dir,`image-${index}.jpg`);await writeFile(file,img.data);args.push('--image',file);}
         args.push('-');
-        await runProcess(binary, args, { input, cwd: dir, signal: options.signal });
+        await runProcess(binary, args, { input, cwd: dir, signal: options.signal, cliLabel: 'Codex CLI' });
         response = await readFile(output, 'utf8');
       } else {
         // Without --verbatim Grok offloads long prompts to a CLI-local file,
@@ -131,7 +157,7 @@ export async function generate(options) {
           const json=JSON.stringify(blocks);if(Buffer.byteLength(json)>220000)throw Error('Grok CLI image request exceeds the operating system argument limit. Use a shorter chat or fewer images.');args.splice(0,2,'--prompt-json',json);
         }
         if (options.reasoningEffort) args.push('--reasoning-effort', options.reasoningEffort);
-        response = await runProcess(binary, args, { cwd: dir, signal: options.signal, env: { GROK_BACKEND_SEARCH: '0' } });
+        response = await runProcess(binary, args, { cwd: dir, signal: options.signal, env: { GROK_BACKEND_SEARCH: '0' }, cliLabel: 'Grok CLI' });
       }
       return response;
     }, options.tools, options.signal);
