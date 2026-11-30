@@ -96,6 +96,7 @@ Everything in the browser UI is built with **Harness's own native UI primitives,
 - **Automatic multi-ecosystem project instructions:** Loads `instructions.md`, `INSTRUCTIONS.md`, and `.github/copilot-instructions.md` from `.git` root down to the session directory alongside Harness's native `AGENTS.md` and `CLAUDE.md`, plus personal (`~/.copilot/instructions`) and workspace (`.github/instructions`) instruction cards.
 - **Global skill discovery & per-project switches:** Auto-discovers nested/symlinked skills under `~/.agents/skills`, `~/.codex/skills`, `$CODEX_HOME/skills`, and local Codex Pro profiles, plus custom user-wide **Skill folders** you manage live. Every skill starts **disabled by default** and toggles independently per project.
 - **One-click Markdown & ZIP exports + Auto-save:** Export the full chat (`.md`), any single assistant response (`-response.md`), or a full session ZIP bundle (`session.md` + per-turn `chats/NNN-*.md` + `README.md`), or enable **Auto-save sessions** to snapshot ZIP bundles after every sent message and finished turn.
+- **Clickable export paths:** The saved path in the status line opens in Preview; right-click it to copy the full path or the project-relative path.
 - **Power-user polish:** Shell-style `Up`/`Down` composer history (up to 100 sent messages), sidebar **Group by activity** (Working vs. Recent), and a pinned high-contrast black-and-white favicon so multi-port tabs stay visually consistent.
 
 ---
