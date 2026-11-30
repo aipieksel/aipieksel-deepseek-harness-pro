@@ -1,0 +1,334 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Dock / LaunchServices apps get a stripped PATH. Homebrew Node lives outside it.
+PATH="/opt/homebrew/bin:/usr/local/bin:${HOME}/.local/bin:${PATH:-/usr/bin:/bin:/usr/sbin:/sbin}"
+export PATH
+
+# A GUI session can retain TMPDIR from a volume that is no longer mounted.
+if [[ ! -d "${TMPDIR:-/tmp}" || ! -w "${TMPDIR:-/tmp}" ]]; then
+  TMPDIR="$(/usr/bin/getconf DARWIN_USER_TEMP_DIR)"
+  [[ -d "$TMPDIR" && -w "$TMPDIR" ]] || TMPDIR=/tmp
+  export TMPDIR
+fi
+
+
+launcher_root="$(cd "$(dirname "$(realpath "$0")")/.." && pwd -P)"
+runtime="${DSH_RUNTIME:-${HOME}/.local/share/deepseek-harness/runtime}"
+registry="${HOME}/.local/share/deepseek-harness/projects/projects.tsv"
+base_state="${HOME}/.local/share/deepseek-harness/projects"
+harness_home="$(dirname "$base_state")"
+shared_dir="${harness_home}/shared"
+shared_credentials="${shared_dir}/.credentials.yaml"
+shared_patch="${shared_dir}/launcher-credentials.patch.yml"
+dsh_bin="${runtime}/node_modules/.bin/dsh"
+
+usage() {
+  cat >&2 <<'USAGE'
+Usage:
+  aipieksel-dsh-pro <project-name-or-path> [--port PORT] [--host HOST] [--open] [--no-token] [-- <extra dsh web args>]
+  aipieksel-dsh-pro --list
+
+Examples:
+  aipieksel-dsh-pro agentic-editor
+  aipieksel-dsh-pro /path/to/project --port 3186
+USAGE
+}
+
+slugify() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'
+}
+
+# One native credentials document for every project, so a key added once is
+# available everywhere. The Harness Pro toolkit owns the seeding, merge and
+# patch-file logic; this launcher only supplies the paths.
+prepare_shared_credentials() {
+  local project_state="$1"
+  node "${launcher_root}/plugins/aipieksel-dsh-pro/scripts/shared-credentials.mjs" \
+    prepare "$shared_credentials" "$shared_patch" "$project_state" \
+    "$base_state" "${harness_home}/state/.credentials.yaml"
+}
+
+seed_workspace() {
+  local state_dir="$1"
+  local project_path="$2"
+  local storage_dir="${state_dir}/storages"
+  local workspace_json="${storage_dir}/workspace.json"
+
+  mkdir -p "$storage_dir"
+
+  WORKSPACE_JSON="$workspace_json" PROJECT_PATH="$project_path" node <<'NODE'
+const crypto = require("node:crypto");
+const fs = require("node:fs");
+const path = require("node:path");
+
+const file = process.env.WORKSPACE_JSON;
+const projectPath = fs.realpathSync(process.env.PROJECT_PATH);
+const title = path.basename(projectPath) || projectPath;
+
+function emptyDocument() {
+  return {
+    unit: { name: "workspace", version: 2 },
+    global: { initialized: true, workspaceIds: [], archivedSessionIds: [] },
+    tables: { workspaces: {} },
+  };
+}
+
+function assertWorkspaceDocument(document) {
+  if (document === null || typeof document !== "object" || Array.isArray(document)) {
+    throw new Error("workspace storage is not a JSON object");
+  }
+  if (
+    document.unit?.name !== "workspace"
+    || document.unit?.version !== 2
+  ) {
+    throw new Error("workspace storage has an unexpected unit header");
+  }
+  document.global ??= {};
+  document.tables ??= {};
+  document.tables.workspaces ??= {};
+  if (document.tables.workspaces === null || typeof document.tables.workspaces !== "object" || Array.isArray(document.tables.workspaces)) {
+    throw new Error("workspace storage workspaces table is not an object");
+  }
+  if (!Array.isArray(document.global.workspaceIds)) document.global.workspaceIds = [];
+  if (!Array.isArray(document.global.archivedSessionIds)) document.global.archivedSessionIds = [];
+}
+
+let document;
+try {
+  document = JSON.parse(fs.readFileSync(file, "utf8"));
+} catch (error) {
+  if (error.code !== "ENOENT") throw error;
+  document = emptyDocument();
+}
+assertWorkspaceDocument(document);
+
+let changed = false;
+const records = document.tables.workspaces;
+let workspaceId = Object.entries(records)
+  .find(([, record]) => record && typeof record === "object" && record.path === projectPath)
+  ?.[0];
+
+if (workspaceId === undefined) {
+  workspaceId = crypto.randomUUID();
+  const now = new Date().toISOString();
+  records[workspaceId] = {
+    path: projectPath,
+    title,
+    sessionIds: [],
+    createdAt: now,
+    updatedAt: now,
+  };
+  changed = true;
+}
+
+if (!document.global.workspaceIds.includes(workspaceId)) {
+  document.global.workspaceIds = [
+    workspaceId,
+    ...document.global.workspaceIds.filter((id) => records[id] !== undefined),
+  ];
+  changed = true;
+}
+
+if (document.global.initialized !== true) {
+  document.global.initialized = true;
+  changed = true;
+}
+
+if (changed) {
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 });
+  fs.renameSync(tmp, file);
+}
+NODE
+}
+
+lookup_project() {
+  local wanted="$1"
+  awk -F '\t' -v wanted="$wanted" '
+    /^[[:space:]]*($|#)/ { next }
+    $1 == wanted { print $1 "\t" $2 "\t" $3; found = 1; exit }
+    END { exit found ? 0 : 1 }
+  ' "$registry"
+}
+
+if [[ ! -x "$dsh_bin" ]]; then
+  printf 'DeepSeek Harness is not installed at %s\n' "$dsh_bin" >&2
+  printf 'Run: npm install --prefix %q\n' "$runtime" >&2
+  exit 127
+fi
+
+invoked_name=$(basename "$0")
+if [[ "$invoked_name" == dsh-* && "$invoked_name" != "dsh-harness-pro" && "$invoked_name" != "dsh-project" ]]; then
+  set -- "${invoked_name#dsh-}" "$@"
+fi
+
+if [[ $# -eq 0 ]]; then
+  usage
+  exit 2
+fi
+
+if [[ ${1:-} == "--list" ]]; then
+  awk -F '\t' '
+    /^[[:space:]]*($|#)/ { next }
+    NF >= 3 { printf "%-30s %-6s %s\n", $1, $3, $2 }
+  ' "$registry"
+  exit 0
+fi
+
+if [[ ${1:-} == "--config" ]]; then
+  printf '%s\n' "$registry"
+  exit 0
+fi
+
+target="$1"
+shift
+host="127.0.0.1"
+port=""
+open_browser="0"
+no_token="0"
+extra_args=()
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --host)
+      [[ $# -ge 2 ]] || { usage; exit 2; }
+      host="$2"
+      shift 2
+      ;;
+    --port)
+      [[ $# -ge 2 ]] || { usage; exit 2; }
+      port="$2"
+      shift 2
+      ;;
+    --open)
+      open_browser="1"
+      shift
+      ;;
+    --no-token)
+      no_token="1"
+      shift
+      ;;
+    --)
+      shift
+      extra_args=("$@")
+      break
+      ;;
+    *)
+      printf 'Unknown option: %s\n' "$1" >&2
+      usage
+      exit 2
+      ;;
+  esac
+done
+
+if [[ -d "$target" ]]; then
+  project_path=$(cd "$target" && pwd -P)
+  project_slug=$(slugify "$(basename "$project_path")")
+  default_port=""
+else
+  row=$(lookup_project "$target") || {
+    printf 'Unknown project name or path: %s\n\n' "$target" >&2
+    usage
+    printf '\nRegistered projects:\n' >&2
+    "$0" --list >&2
+    exit 2
+  }
+  IFS=$'\t' read -r project_slug project_path default_port <<<"$row"
+fi
+
+if [[ ! -d "$project_path" ]]; then
+  printf 'Project path does not exist: %s\n' "$project_path" >&2
+  exit 1
+fi
+project_path=$(cd "$project_path" && pwd -P)
+
+if [[ -z "$port" ]]; then
+  port="$default_port"
+fi
+if [[ -z "$port" ]]; then
+  port="3081"
+fi
+if ! [[ "$port" =~ ^[0-9]+$ ]] || (( port < 1 || port > 65535 )); then
+  printf 'Invalid port: %s\n' "$port" >&2
+  exit 2
+fi
+
+state_dir="${base_state}/${project_slug}/state"
+mkdir -p "$state_dir"
+seed_workspace "$state_dir" "$project_path"
+prepare_shared_credentials "$state_dir"
+
+harness_pro_dir="${launcher_root}/plugins/aipieksel-dsh-pro"
+harness_pro_patch="${harness_pro_dir}/cordis.patch.yml"
+if [[ ! -f "${harness_pro_dir}/node_modules/@aipieksel/deepseek-codex-grok-cli-integration/package.json" || ! -f "${harness_pro_dir}/node_modules/@aipieksel/deepseek-microphone-cleanup-integration/package.json" ]]; then
+  printf 'Harness Pro dependencies are not installed. Run: %s/plugins/aipieksel-dsh-pro/scripts/install.sh\n' "$launcher_root" >&2
+  exit 1
+fi
+mkdir -p "${state_dir}/profiles/web/node_modules"
+ln -sfn "$harness_pro_dir" "${state_dir}/profiles/web/node_modules/aipieksel-dsh-pro"
+if [[ -L "${state_dir}/profiles/web/node_modules/dsh-harness-pro" ]]; then
+  rm -f "${state_dir}/profiles/web/node_modules/dsh-harness-pro"
+fi
+
+printf 'Project: %s\n' "$project_slug"
+printf 'Root:    %s\n' "$project_path"
+printf 'State:   %s\n' "$state_dir"
+printf 'URL:     http://%s:%s/\n' "$host" "$port"
+
+cd "$project_path"
+export DSH_HOME="$state_dir"
+export HARNESS_PRO_DATA="${launcher_root}/data"
+export HARNESS_PRO_HOME="${HARNESS_PRO_DATA}/state"
+export HARNESS_PRO_PROJECT_SLUG="$project_slug"
+export AGENTS_PRO_HOME="$HARNESS_PRO_HOME"
+mkdir -p "$HARNESS_PRO_DATA" "$HARNESS_PRO_HOME" "$HARNESS_PRO_DATA/logs"
+# Copy the pre-rename state before the plugin opens its store. This is local
+# filesystem work only; the slower dependency checks stay in the background.
+if [[ ! -f "$HARNESS_PRO_HOME/settings.json" ]]; then
+  for previous in "${HOME}/.harness-pro/harness" "${HOME}/.agents-pro/harness"; do
+    if [[ -f "${previous}/settings.json" ]]; then
+      cp -R "${previous}/." "$HARNESS_PRO_HOME/"
+      break
+    fi
+  done
+fi
+# Apply the repo roots immediately; the slower runtime checks run in the
+# background below. Existing python/model/ffmpeg choices are preserved.
+SETTINGS_FILE="${HARNESS_PRO_HOME}/settings.json" DATA_ROOT="$HARNESS_PRO_DATA" node <<'NODE' || true
+const fs = require('node:fs');
+const path = require('node:path');
+const file = process.env.SETTINGS_FILE;
+let settings = {};
+try { settings = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+const previous = new Set(settings.previousRecordingDirectories || []);
+if (settings.recordingsDirectory) previous.add(settings.recordingsDirectory);
+settings.recordingsDirectory = path.join(process.env.DATA_ROOT, 'recordings');
+settings.exportDirectory = path.join(process.env.DATA_ROOT, 'sessions');
+settings.previousRecordingDirectories = [...previous].filter(value => value && value !== settings.recordingsDirectory);
+settings.settingsVersion = settings.settingsVersion || 1;
+fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+const temporary = `${file}.${process.pid}.tmp`;
+fs.writeFileSync(temporary, `${JSON.stringify(settings, null, 2)}\n`, { mode: 0o600 });
+fs.renameSync(temporary, file);
+NODE
+# Runtime downloads must never block the web app. Build performs the same
+# idempotent check synchronously; launch repeats it in the background.
+if [[ "${HARNESS_PRO_SKIP_BOOTSTRAP:-0}" != "1" && -x "${launcher_root}/plugins/aipieksel-dsh-pro/scripts/bootstrap.sh" ]]; then
+  HARNESS_PRO_DATA="$HARNESS_PRO_DATA" HARNESS_PRO_HOME="$HARNESS_PRO_HOME" \
+    "${launcher_root}/plugins/aipieksel-dsh-pro/scripts/bootstrap.sh" \
+    >>"${HARNESS_PRO_DATA}/logs/bootstrap.log" 2>&1 &
+fi
+if [[ "$no_token" == "1" ]]; then
+  export DSH_DISABLE_BROWSER_TOKEN=1
+fi
+
+command_args=(web --patch "$harness_pro_patch" --patch "$shared_patch" --host "$host" --port "$port")
+if [[ "$open_browser" != "1" ]]; then
+  command_args+=(--no-open)
+fi
+if [[ ${#extra_args[@]} -gt 0 ]]; then
+  command_args+=("${extra_args[@]}")
+fi
+
+exec "$dsh_bin" "${command_args[@]}"
